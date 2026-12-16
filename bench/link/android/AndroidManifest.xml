@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.monitor.bench">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36"/>
+  <uses-feature android:name="android.hardware.usb.accessory"/>
+  <application android:label="Monitor Bench" android:debuggable="true" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+    <activity android:name=".Main" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode">
+      <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+      <intent-filter><action android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"/></intent-filter>
+      <meta-data android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" android:resource="@xml/accessory"/>
+    </activity>
+  </application>
+</manifest>

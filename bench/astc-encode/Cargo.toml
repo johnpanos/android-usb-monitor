@@ -1,0 +1,10 @@
+[package]
+name = "astc-encode"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ash = { version = "0.38", features = ["linked", "std"], default-features = false }
+
+[profile.release]
+debug = true

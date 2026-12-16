@@ -1,0 +1,9 @@
+target/
+build/
+*.apk
+*.idsig
+*.keystore
+*.spv
+*.log
+__pycache__/
+.claude/

@@ -1,0 +1,123 @@
+#version 460
+// Realtime ASTC encoder: one partition, RGB endpoints at 8 bits, full-res weight grid.
+// One workgroup = one tile of 8x8 blocks, stored contiguously. In 4x4 mode a tile is flagged
+// dirty when any block differs from what the buffer already held.
+// 4x4: 12 weight levels (8 bpp). 6x6: 3 weight levels (3.56 bpp).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const int BS = 4;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, std430) buffer Out { uvec4 blk[]; };
+layout(binding = 3, std430) buffer Dirty { uint dirty[]; };
+// [0..243) packed trits; [243..255) weight rank -> trit | bits<<2 | unquantized<<8
+layout(binding = 2, std430) readonly buffer Tab { uint tab[]; };
+layout(push_constant) uniform PC { ivec2 size; ivec2 tiles; };
+
+const int N = BS * BS;
+const int LEVELS = BS == 4 ? 12 : 3;
+const uint MBITS = BS == 4 ? 2 : 0;
+// Block modes: 4x4 grid, 0..11 weights / 6x6 grid, 0..2 weights
+const uint MODE = BS == 4 ? 0x251u : 0x114u;
+
+uvec2 s; uint pos;
+void put(uint v, uint n) {
+    if (pos < 32) { s.x |= v << pos; if (pos + n > 32) s.y |= v >> (32 - pos); }
+    else s.y |= v << (pos - 32);
+    pos += n;
+}
+
+vec3 px[36];
+uint rank_[36];
+uint best[36];
+
+uint entry(uint r) { return BS == 4 ? tab[243 + r] : r; }
+float wval(uint r) { return BS == 4 ? float(tab[243 + r] >> 8) / 64.0 : float(r) * 0.5; }
+
+void main() {
+    ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+
+    vec3 mean = vec3(0), lo = vec3(1), hi = vec3(0);
+    for (int i = 0; i < N; i++) {
+        ivec2 p = min(b * BS + ivec2(i % BS, i / BS), size - 1);
+        px[i] = texelFetch(src, p, 0).rgb;
+        mean += px[i]; lo = min(lo, px[i]); hi = max(hi, px[i]);
+    }
+    mean /= float(N);
+
+    uvec3 q0 = uvec3(round(px[0] * 255.0)), q1 = q0;
+    for (int i = 0; i < N; i++) best[i] = 0;
+
+    if (any(greaterThan(hi, lo))) {
+        // Principal axis of the block's colours
+        vec3 d0 = vec3(0), d1 = vec3(0);   // xx yy zz / xy xz yz
+        for (int i = 0; i < N; i++) {
+            vec3 d = px[i] - mean;
+            d0 += d * d; d1 += vec3(d.x * d.y, d.x * d.z, d.y * d.z);
+        }
+        mat3 cov = mat3(d0.x, d1.x, d1.y, d1.x, d0.y, d1.z, d1.y, d1.z, d0.z);
+        vec3 ax = d0.x > d0.y ? (d0.x > d0.z ? cov[0] : cov[2]) : (d0.y > d0.z ? cov[1] : cov[2]);
+        for (int k = 0; k < 4; k++) {
+            ax = cov * ax;
+            ax /= max(max(abs(ax.x), max(abs(ax.y), abs(ax.z))), 1e-12);
+        }
+        ax = normalize(ax);
+        float tl = 1e9, th = -1e9;
+        for (int i = 0; i < N; i++) { float t = dot(px[i] - mean, ax); tl = min(tl, t); th = max(th, t); }
+        vec3 e0 = mean + ax * tl, e1 = mean + ax * th;
+
+        float bestErr = 1e9;
+        for (int it = 0; it < 3; it++) {
+            uvec3 c0 = uvec3(round(clamp(e0, 0, 1) * 255.0)), c1 = uvec3(round(clamp(e1, 0, 1) * 255.0));
+            vec3 f0 = vec3(c0) / 255.0, dir = vec3(c1) / 255.0 - f0;
+            float inv = 1.0 / max(dot(dir, dir), 1e-9), err = 0;
+            float aa = 0, ab = 0, bb = 0; vec3 xa = vec3(0), xb = vec3(0);
+            for (int i = 0; i < N; i++) {
+                float t = clamp(dot(px[i] - f0, dir) * inv, 0, 1);
+                rank_[i] = uint(round(t * float(LEVELS - 1)));
+                float w = wval(rank_[i]);
+                vec3 d = f0 + dir * w - px[i]; err += dot(d, d);
+                float u = 1 - w;
+                aa += u * u; ab += u * w; bb += w * w; xa += u * px[i]; xb += w * px[i];
+            }
+            if (err < bestErr) {
+                bestErr = err; q0 = c0; q1 = c1;
+                for (int i = 0; i < N; i++) best[i] = rank_[i];
+            }
+            // Least-squares endpoints for the chosen weights
+            float det = aa * bb - ab * ab;
+            if (bestErr < 1e-7 || abs(det) < 1e-6) break;
+            e0 = (xa * bb - xb * ab) / det; e1 = (xb * aa - xa * ab) / det;
+        }
+        // Decoder applies blue contraction when sum(e1) < sum(e0); order endpoints to avoid it
+        if (q1.x + q1.y + q1.z < q0.x + q0.y + q0.z) {
+            uvec3 t = q0; q0 = q1; q1 = t;
+            for (int i = 0; i < N; i++) best[i] = uint(LEVELS - 1) - best[i];
+        }
+    }
+
+    // Weights: integer sequence of trits, stored bit-reversed from the top of the block
+    s = uvec2(0); pos = 0;
+    for (int g = 0; g + 5 <= N; g += 5) {
+        uint e[5]; for (int k = 0; k < 5; k++) e[k] = entry(best[g + k]);
+        uint T = tab[(e[0] & 3) + 3 * (e[1] & 3) + 9 * (e[2] & 3) + 27 * (e[3] & 3) + 81 * (e[4] & 3)];
+        uint m = (1u << MBITS) - 1;
+        put((e[0] >> 2) & m, MBITS); put(T & 3, 2);
+        put((e[1] >> 2) & m, MBITS); put((T >> 2) & 3, 2);
+        put((e[2] >> 2) & m, MBITS); put((T >> 4) & 1, 1);
+        put((e[3] >> 2) & m, MBITS); put((T >> 5) & 3, 2);
+        put((e[4] >> 2) & m, MBITS); put((T >> 7) & 1, 1);
+    }
+    uint l = entry(best[N - 1]);   // 16 and 36 both leave one trailing weight
+    put((l >> 2) & ((1u << MBITS) - 1), MBITS); put(l & 3, 2);
+    uvec2 w = s;
+
+    // Endpoints r0 r1 g0 g1 b0 b1, 8 bits each from bit 17
+    s = uvec2(0); pos = 17;
+    put(q0.x, 8); put(q1.x, 8); put(q0.y, 8); put(q1.y, 8); put(q0.z, 8);
+    uint top = q1.z;               // bits 57..64
+    s.y |= top << 25;
+    uvec4 v = uvec4(s.x | MODE | (8u << 13), s.y, bitfieldReverse(w.y) | (top >> 7), bitfieldReverse(w.x));
+    uint tile = gl_WorkGroupID.y * tiles.x + gl_WorkGroupID.x;
+    uint i = tile * 64 + gl_LocalInvocationIndex;
+    if (BS == 6) blk[i] = v;
+    else if (blk[i] != v) { blk[i] = v; dirty[tile] = 1; }
+}

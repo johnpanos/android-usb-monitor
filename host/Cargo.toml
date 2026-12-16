@@ -1,0 +1,15 @@
+[package]
+name = "monitor-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ash = { version = "0.38", features = ["linked", "std"], default-features = false }
+zbus = "5"
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+debug = 1
