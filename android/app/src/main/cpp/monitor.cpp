@@ -23,6 +23,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include "boost.h"
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "monitor", __VA_ARGS__)
 
 static const uint32_t MAGIC = 0x4e4f4d32;
@@ -63,6 +64,7 @@ static void helloLocked() {
 static void hello() { std::lock_guard<std::mutex> l(sendMu); helloLocked(); }
 
 static EGLDisplay dpy; static EGLConfig cfg; static EGLContext ctx; static EGLSurface es = EGL_NO_SURFACE, pb;
+static int newest = -1;   // when set, the copy is out of date and this texture holds the whole picture
 static bool canFront, front; static int64_t lastBig; static GLuint fbo, fboTex; static GLuint prog, pbo[3], tex[2]; static uint8_t* map[3]; static bool mapped; static int tw[2], th[2], uRect, uSize;
 static const size_t CAP = 12 << 20;
 static const int BLOCK[2] = {4, 6};
@@ -102,14 +104,20 @@ static void initGl() {
     LOG("GL: %s, shared upload buffer %s, err %x", glGetString(GL_RENDERER), mapped ? "on" : "off", glGetError());
 }
 
-// Shows the copy through the display queue. With toFront, the buffer shown stays the one that is drawn into.
-static void showCopy(bool toFront) {
+// Draws one rectangle of the current texture
+static void quad(GLuint target, int x, int y, int w, int h) { glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target); glUniform4f(uRect, x, y, w, h); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); }
+
+// Shows the copy, or the current texture, through the display queue. With toFront, the buffer shown stays the one that is drawn into.
+static void showCopy(bool toFront, bool texture = false) {
     if (canFront) eglSurfaceAttrib(dpy, es, EGL_RENDER_BUFFER, toFront ? EGL_SINGLE_BUFFER : EGL_BACK_BUFFER);
     if (front) {   // leaving: the switch happens at a swap, and only then is there a separate buffer to draw into
         eglSurfaceAttrib(dpy, es, EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID, EGL_FALSE); eglSwapBuffers(dpy, es);
     }
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (texture) quad(0, 0, 0, W, H);
+    else {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
     eglSwapBuffers(dpy, es);
     EGLint rb = 0; if (canFront) eglQueryContext(dpy, ctx, EGL_RENDER_BUFFER, &rb);
     front = rb == EGL_SINGLE_BUFFER;
@@ -134,7 +142,7 @@ static void applySurface() {
             if (!fbo) glGenFramebuffers(1, &fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTex, 0);
             glViewport(0, 0, W, H); glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
-            front = false; lastBig = 0; showCopy(canFront);
+            front = false; lastBig = 0; newest = -1; showCopy(canFront);
             LOG("surface %dx%d %d Hz, front buffer %s, err %x", W, H, hz, front ? "on" : "off", eglGetError());
         }
         doneGen = wantGen;
@@ -157,6 +165,9 @@ static bool rd(int fd, void* p, size_t n) {
     return true;
 }
 
+static Boost boost;
+static constexpr uint32_t MOTION = 64 << 10;   // a frame this large means the picture is moving
+
 static void serve(int fd) {
     std::vector<Rect> rects; uint32_t f = 0;
     for (;;) {
@@ -165,12 +176,17 @@ static void serve(int fd) {
         if (h.type == PING) { Out o{MAGIC, PONG, 0, 0, {h.t, now()}}; sendAll(&o, sizeof o); continue; }
         if (h.type == STATS) { renderEnv->CallStaticVoidMethod(cls, onStats, (jint)h.h, (jint)h.w); continue; }
         if (h.type != FRAME || h.len > CAP || h.n > 65536) return;
+        if (h.len > MOTION) boost.poke();
         int64_t t0 = now(); int b = f++ % 3, k = h.bs == 6;
         rects.resize(h.n);
         if (!rd(fd, rects.data(), h.n * sizeof(Rect)) || !rd(fd, map[b], h.len)) return;
         int64_t t1 = now(), t2 = 0;
         applySurface();
         if (es != EGL_NO_SURFACE && (int)h.w == W && (int)h.h == H) {   // frames for an old size are dropped
+            // A whole picture goes to the screen straight from its texture. The copy catches up when a partial one follows.
+            bool whole = h.n == 1 && !rects[0].x && !rects[0].y && rects[0].w >= W && rects[0].h >= H;
+            glUniform2f(uSize, W, H);
+            if (!whole && newest >= 0) { glBindTexture(GL_TEXTURE_2D, tex[newest]); quad(fbo, 0, 0, W, H); newest = -1; }
             int px = h.bs * 8, w = (W + px - 1) / px * px, hh = (H + px - 1) / px * px;
             if (tw[k] != w || th[k] != hh) {
                 glDeleteTextures(1, &tex[k]); glGenTextures(1, &tex[k]); glBindTexture(GL_TEXTURE_2D, tex[k]);
@@ -179,15 +195,13 @@ static void serve(int fd) {
             }
             glBindTexture(GL_TEXTURE_2D, tex[k]); glBindBuffer(GL_PIXEL_UNPACK_BUFFER, mapped ? pbo[b] : 0);
             for (auto& r : rects) glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, r.x, r.y, r.w, r.h, FMT[k], r.w / h.bs * (r.h / h.bs) * 16, mapped ? (void*)(uintptr_t)r.off : map[b] + r.off);
-            glUniform2f(uSize, W, H);
-            auto draw = [&](GLuint target) { glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
-                for (auto& r : rects) { glUniform4f(uRect, r.x, r.y, r.w, r.h); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); } };
-            draw(fbo);
+            auto draw = [&](GLuint target) { for (auto& r : rects) quad(target, r.x, r.y, r.w, r.h); };
+            if (whole) newest = k; else draw(fbo);
             // Sharpening (t == 0) changes no shapes, so it cannot tear visibly
             int64_t area = 0; for (auto& r : rects) area += r.w * r.h;
             if (h.t && area * 8 > (int64_t)W * H) lastBig = t1;
             bool direct = canFront && (!tearFree || t1 - lastBig > 100000000);   // no switching back and forth during motion
-            if (direct && front) draw(0); else showCopy(direct);
+            if (direct && front) draw(0); else showCopy(direct, whole);
             glFinish(); t2 = now(); setLink(2);
             GLenum e = glGetError(); if (e) LOG("GL error %x", e);
         }
@@ -212,7 +226,7 @@ static void mainLoop() {
 }
 static void startOnce() {
     static std::once_flag once;
-    std::call_once(once, [] { wake = eventfd(0, EFD_CLOEXEC); std::thread(mainLoop).detach(); });
+    std::call_once(once, [] { wake = eventfd(0, EFD_CLOEXEC); boost.start(); std::thread(mainLoop).detach(); });
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* v, void*) {
@@ -244,9 +258,11 @@ extern "C" JNIEXPORT void JNICALL Java_dev_monitor_app_Native_serve(JNIEnv*, job
     cv.wait(l, [&] { return served >= id; });
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_monitor_app_Native_pen(JNIEnv*, jobject, jint flags, jfloat x, jfloat y, jfloat p, jfloat tx, jfloat ty) {
+    boost.poke();
     uint32_t v[16] = {MAGIC, PEN, (uint32_t)flags}; float f[] = {x, y, p, tx, ty}; memcpy(v + 3, f, sizeof f); sendAll(v, sizeof v);
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_monitor_app_Native_touch(JNIEnv*, jobject, jint a, jint id, jfloat x, jfloat y) {
+    boost.poke();
     uint32_t xi, yi; memcpy(&xi, &x, 4); memcpy(&yi, &y, 4); send4(TOUCH, a, id, xi, yi);
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_monitor_app_Native_leave(JNIEnv*, jobject) { send4(LEAVE, 0, 0, 0, 0); }

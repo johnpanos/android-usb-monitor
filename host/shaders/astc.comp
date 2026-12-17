@@ -2,9 +2,11 @@
 // Realtime ASTC encoder: one partition, RGB endpoints at 8 bits, full-res weight grid.
 // One workgroup = one tile of 8x8 blocks, stored contiguously. In 4x4 mode a tile is flagged
 // dirty when any block differs from what the buffer already held.
+// LINEAR stores the blocks row by row across the whole picture instead, and flags changes in 6x6 mode too.
 // 4x4: 12 weight levels (8 bpp). 6x6: 3 weight levels (3.56 bpp).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(constant_id = 0) const int BS = 4;
+layout(constant_id = 1) const bool LINEAR = false;
 layout(binding = 0) uniform sampler2D src;
 layout(binding = 1, std430) buffer Out { uvec4 blk[]; };
 layout(binding = 3, std430) buffer Dirty { uint dirty[]; };
@@ -118,6 +120,7 @@ void main() {
     uvec4 v = uvec4(s.x | MODE | (8u << 13), s.y, bitfieldReverse(w.y) | (top >> 7), bitfieldReverse(w.x));
     uint tile = gl_WorkGroupID.y * tiles.x + gl_WorkGroupID.x;
     uint i = tile * 64 + gl_LocalInvocationIndex;
-    if (BS == 6) blk[i] = v;
+    if (LINEAR) i = gl_GlobalInvocationID.y * tiles.x * 8 + gl_GlobalInvocationID.x;
+    if (BS == 6 && !LINEAR) blk[i] = v;
     else if (blk[i] != v) { blk[i] = v; dirty[tile] = 1; }
 }

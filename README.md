@@ -16,6 +16,10 @@ Instead of a video codec, frames are compressed on the PC's GPU to [ASTC](https:
 
 Small changes use 4x4 blocks (8 bits per pixel, close to lossless for text). Large changes use 6x6 blocks (3.56 bits per pixel), then are sharpened to 4x4 when motion stops.
 
+When nearly everything changes for several frames in a row (video, games), whole frames are sent instead of separate tiles. That skips the search for changed tiles on the PC and most of the drawing work on the device.
+
+While the picture moves, the app keeps a few of the device's processor cores awake with lowest-priority threads. Otherwise they slow down between frames, and the next large frame takes up to three times as long to arrive. This uses more battery during motion, and stops when the picture is still or the device gets warm.
+
 Rotating or folding the device resizes the live monitor, so the picture is always 1:1 and windows stay on it.
 
 ## Measurements
@@ -72,9 +76,10 @@ To pair again, use "Forget paired PCs" in the app's settings. The PC's keys are 
 | `tests/pairing.sh` | Pairing happens once, impostors are refused | GNOME |
 | `tests/app.sh SERIAL` | The real app and pairing window, end to end. Clears the app's data. | an emulator or device |
 | `tests/pen.sh` | Position, pressure, tilt, eraser. Adds a monitor to your desktop for about 10 seconds. | GNOME, `/dev/uinput` |
+| `tests/whole.sh` | After full-screen motion the picture is sharp and exactly right | GNOME, `numpy` |
 | `tests/tearing.sh SERIAL` | No torn pictures at full speed | a connected device, `ffmpeg` |
 
-The first three run in a hidden GNOME session. `tools/fakephone.py PORT` stands in for a device (connect with `monitor-host --port PORT`). `tools/testpattern.py scroll|type|still|flash|split [seconds]` shows test content on the virtual monitor.
+`windows.sh`, `pairing.sh` and `whole.sh` run in a hidden GNOME session. `tools/fakephone.py PORT` stands in for a device (connect with `monitor-host --port PORT`). `tools/testpattern.py scroll|type|still|video|freeze|frozen|flash|split [seconds]` shows test content on the virtual monitor.
 
 ## Known limitations
 

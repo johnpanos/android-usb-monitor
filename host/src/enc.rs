@@ -16,7 +16,7 @@ pub fn grid(w: u32, h: u32, k: usize) -> (u32, u32) { (w.div_ceil(BS[k] * 8), h.
 pub struct Enc {
     _entry: Entry, inst: Instance, pd: vk::PhysicalDevice, dev: Device, fdext: khr::external_memory_fd::Device,
     queue: vk::Queue, qf: u32, cb: vk::CommandBuffer, fence: vk::Fence, samp: vk::Sampler,
-    dsl: [vk::DescriptorSetLayout; 2], layout: vk::PipelineLayout, pipe: [vk::Pipeline; 2], pool: vk::DescriptorPool,
+    dsl: [vk::DescriptorSetLayout; 2], layout: vk::PipelineLayout, pipe: [vk::Pipeline; 3], pool: vk::DescriptorPool,
     tab: Buf, size: Option<Size>, imgs: HashMap<u64, Img>,
 }
 unsafe impl Send for Enc {}
@@ -75,9 +75,9 @@ impl Enc {
         let layout = dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsl[..1]).push_constant_ranges(&pcr), None).unwrap();
         let spv = ash::util::read_spv(&mut std::io::Cursor::new(&include_bytes!(concat!(env!("OUT_DIR"), "/astc.spv"))[..])).unwrap();
         let sm = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spv), None).unwrap();
-        let pipe = BS.map(|bs| {
-            let sme = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
-            let sd = (bs as i32).to_ne_bytes();
+        let pipe = [(4, 0), (6, 0), (6, 1)].map(|(bs, linear)| {
+            let sme = [0, 1].map(|i| vk::SpecializationMapEntry { constant_id: i, offset: i * 4, size: 4 });
+            let sd: Vec<u8> = [bs, linear].iter().flat_map(|x: &i32| x.to_ne_bytes()).collect();
             let spec = vk::SpecializationInfo::default().map_entries(&sme).data(&sd);
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main").specialization_info(&spec);
             dev.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).unwrap()[0]
@@ -147,7 +147,12 @@ impl Enc {
         Img { img, mem, view, ds: [ds[0], ds[1]] }
     }
 
-    pub fn encode(&mut self, f: &Frame, k: usize) { unsafe {
+    pub fn encode(&mut self, f: &Frame, k: usize) { self.run(f, k, k) }
+    /// The whole picture in 6x6 blocks, row by row, ready to send as it is.
+    pub fn encode_whole(&mut self, f: &Frame) { self.run(f, 1, 2) }
+    pub fn whole(&self) -> &[u8] { self.tiles(1).as_flattened() }
+
+    fn run(&mut self, f: &Frame, k: usize, pipe: usize) { unsafe {
         if !self.imgs.contains_key(&f.id) { let i = self.import(f); self.imgs.insert(f.id, i); }
         let (i, d) = (&self.imgs[&f.id], &self.dev);
         // Wait for the compositor's rendering to finish (implicit sync on the dma-buf)
@@ -158,7 +163,7 @@ impl Enc {
         let b = vk::ImageMemoryBarrier::default().image(i.img).subresource_range(RANGE).old_layout(vk::ImageLayout::GENERAL).new_layout(vk::ImageLayout::GENERAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT).dst_queue_family_index(self.qf).dst_access_mask(vk::AccessFlags::SHADER_READ);
         d.cmd_pipeline_barrier(self.cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::COMPUTE_SHADER, Default::default(), &[], &[], &[b]);
-        d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, self.pipe[k]);
+        d.cmd_bind_pipeline(self.cb, vk::PipelineBindPoint::COMPUTE, self.pipe[pipe]);
         d.cmd_bind_descriptor_sets(self.cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &i.ds[k..k + 1], &[]);
         let pc: Vec<u8> = [f.w, f.h, gx, gy].iter().flat_map(|x| x.to_ne_bytes()).collect();
         d.cmd_push_constants(self.cb, self.layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);

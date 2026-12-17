@@ -22,6 +22,11 @@ const HELLO: u32 = 1; const ACK: u32 = 2; const PONG: u32 = 3; const TOUCH: u32 
 const MAX_INFLIGHT: u32 = 2;
 /// Above this many changed bytes a frame goes out in 6x6 and is sharpened to 4x4 afterwards.
 const BUDGET: usize = 1_000_000;
+/// When this much of the picture changes in several frames in a row (video, games), whole frames are sent: no search for
+/// the sharp tiles that changed, and one upload on the device. With less, the unchanged part would only fill the cable.
+const WHOLE: f64 = 0.9; const WHOLE_END: f64 = 0.75; const WHOLE_FRAMES: u32 = 3;
+/// Pauses between the frames of a video are not the end of it.
+const WHOLE_SETTLE: Duration = Duration::from_millis(100);
 /// Clock-offset samples needed before latency figures are trusted.
 const WARMUP: usize = 10;
 const SETTLE: Duration = Duration::from_millis(30);
@@ -34,7 +39,7 @@ extern "C" {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)] struct Mode { w: u32, h: u32, hz: u32, dpi: u32, version: u32, pen: bool }
-#[derive(Default)] struct Shared { pending: Option<Frame>, inflight: u32, hello: Option<Mode>, closed: bool, leave: bool, captured: u32,
+#[derive(Default)] struct Shared { pending: Option<Frame>, held: Option<Frame>, inflight: u32, hello: Option<Mode>, closed: bool, leave: bool, captured: u32,
     offset: Option<i64>, rtts: Vec<(i64, i64)>, lat: Vec<f64>, draw: Vec<f64>, read: Vec<f64> }
 static S: Mutex<Option<Shared>> = Mutex::new(None);
 static CV: Condvar = Condvar::new();
@@ -51,7 +56,7 @@ extern "C" fn on_frame(d: *const Desc) {
     if let Some(old) = with(|s| { s.captured += 1; s.pending.replace(f) }) { unsafe { cap_release(old.id) } }
 }
 extern "C" fn on_gone(id: u64) {
-    with(|s| if s.pending.as_ref().is_some_and(|f| f.id == id) { s.pending = None });
+    with(|s| if s.pending.as_ref().is_some_and(|f| f.id == id) { s.pending = None } else if s.held.as_ref().is_some_and(|f| f.id == id) { s.held = None });
     ENC.get().unwrap().lock().unwrap().forget(id);
 }
 extern "C" fn on_scale(s: f64) { if f64::from_bits(SCALE.swap(s.to_bits(), Relaxed)) != s { eprintln!("GNOME scale {s}"); } }
@@ -154,6 +159,20 @@ fn message(e: &Enc, k: usize, set: &[bool], m: (u32, u32), seq: u32, pts: i64) -
     v
 }
 
+fn whole_header(e: &Enc, m: (u32, u32), seq: u32, pts: i64) -> Vec<u8> {
+    let (gx, gy) = grid(m.0, m.1, 1); let mut v = vec![];
+    for x in [MAGIC, FRAME, seq, e.whole().len() as u32, m.0, m.1, BS[1], 1] { v.extend(x.to_le_bytes()); }
+    v.extend(pts.to_le_bytes()); v.resize(64, 0);
+    for x in [0, 0, gx * 48, gy * 48] { v.extend((x as u16).to_le_bytes()); }
+    v.resize(80, 0); v
+}
+/// Ends whole-frame mode: brings the sharp tiles, which it skipped, up to the last frame that was sent.
+/// Returns false when that frame no longer exists.
+fn catch_up(e: &mut Enc, tiles: usize) -> bool {
+    let Some(f) = with(|s| s.held.take()) else { return false };
+    e.encode(&f, 0); e.take_dirty(&mut vec![false; tiles]); unsafe { cap_release(f.id) } true
+}
+
 fn pct(v: &mut [f64], q: f64) -> f64 { if v.is_empty() { return 0.0 } v.sort_by(|a, b| a.total_cmp(b)); v[((v.len() - 1) as f64 * q) as usize] }
 
 /// Keeps one child per attached device. Unplugging ends it, and the monitor with it.
@@ -205,6 +224,7 @@ fn main() {
     let scale = |m: &Mode| scale_opt.unwrap_or(((m.dpi as f64 / 180.0) * 4.0).round().max(4.0) / 4.0);
     let _ = ENC.set(Mutex::new(Enc::new())); with(|_| ());
     let mut cur: Option<Mode> = None; let mut stale: Vec<bool> = vec![]; let mut size = (0, 0); let mut seq = 0u32;
+    let (mut whole, mut streak, mut all_changed) = (false, 0u32, false);
     let mut touch_tx: Option<mpsc::Sender<[u32; 4]>> = None;
     // Since when nothing is showing the monitor (app closed or in the background, screen locked).
     // It is kept for a while, so that a glance at something else does not rearrange the desktop.
@@ -240,7 +260,7 @@ fn main() {
         };
         println!("{name}: app connected");
         let (mut ping, mut report, mut motion) = (Instant::now(), Instant::now(), Instant::now() - SETTLE);
-        let (mut sent, mut bytes, mut coarse, mut dt, mut et) = (0u32, 0usize, 0u32, 0usize, vec![]);
+        let (mut sent, mut bytes, mut coarse, mut wholes, mut dt, mut et) = (0u32, 0usize, 0u32, 0u32, 0usize, vec![]);
         loop {
             expire(&name, &cur, &lost);
             let hidden = lost.is_some();
@@ -277,9 +297,29 @@ fn main() {
             if let Some(f) = f {
                 let t = Instant::now();
                 let mut e = ENC.get().unwrap().lock().unwrap();
-                if e.ensure_size(f.w, f.h) { size = (f.w, f.h); let g = grid(f.w, f.h, 0); stale = vec![true; (g.0 * g.1) as usize]; }
+                if e.ensure_size(f.w, f.h) { size = (f.w, f.h); let g = grid(f.w, f.h, 0); stale = vec![true; (g.0 * g.1) as usize];
+                    (whole, streak, all_changed) = (false, 0, false); if let Some(h) = with(|s| s.held.take()) { unsafe { cap_release(h.id) } } }
+                if whole {
+                    e.encode_whole(&f);
+                    let g = grid(f.w, f.h, 1); let all = (g.0 * g.1) as usize; let n = e.take_dirty(&mut vec![false; all]); dt += n * 9 / 4;
+                    if n as f64 >= all as f64 * WHOLE_END { streak = 0 } else { streak += 1 }
+                    et.push(t.elapsed().as_secs_f64() * 1e3);
+                    let mut ok = true;
+                    if n > 0 && (f.w, f.h) == (m.w, m.h) {
+                        motion = Instant::now(); let h = whole_header(&e, size, seq, f.pts);
+                        with(|s| s.inflight += 1); seq += 1; sent += 1; coarse += 1; wholes += 1; bytes += h.len() + e.whole().len();
+                        ok = s.write_all(&h).and_then(|_| s.write_all(e.whole())).is_ok();
+                    }
+                    if let Some(old) = with(|s| s.held.replace(f)) { unsafe { cap_release(old.id) } }
+                    if streak >= WHOLE_FRAMES { (whole, streak) = (false, 0); all_changed = !catch_up(&mut e, stale.len()); }
+                    if !ok { break }
+                    drop(e);
+                } else {
                 e.encode(&f, 0);
-                let mut d = vec![false; stale.len()]; let n = e.take_dirty(&mut d); dt += n;
+                let mut d = vec![false; stale.len()]; let mut n = e.take_dirty(&mut d);
+                if std::mem::take(&mut all_changed) { d.fill(true); n = d.len(); }
+                dt += n;
+                streak = if n as f64 >= d.len() as f64 * WHOLE { streak + 1 } else { 0 };
                 for (a, b) in stale.iter_mut().zip(&d) { *a |= *b; }
                 if n * 1024 > BUDGET {
                     motion = Instant::now(); coarse += 1;
@@ -295,9 +335,12 @@ fn main() {
                     for (a, b) in stale.iter_mut().zip(&d) { if *b { *a = false } }
                     msgs.push(message(&e, 0, &d, size, seq, f.pts));
                 }
+                if streak >= WHOLE_FRAMES { (whole, streak) = (true, 0); stale.fill(true); }
                 drop(e); unsafe { cap_release(f.id) }
                 et.push(t.elapsed().as_secs_f64() * 1e3);
-            } else if any_stale && idle && motion.elapsed() > SETTLE && size == (m.w, m.h) {
+                }
+            } else if any_stale && idle && motion.elapsed() > if whole { WHOLE_SETTLE } else { SETTLE } && size == (m.w, m.h) {
+                if whole { (whole, streak) = (false, 0); all_changed = !catch_up(&mut ENC.get().unwrap().lock().unwrap(), stale.len()); }
                 // Picture has settled: replace coarse tiles with sharp ones, a budget at a time
                 let mut left = BUDGET / 1024;
                 let d: Vec<bool> = stale.iter_mut().map(|x| { let y = *x && left > 0; if y { left -= 1; *x = false } y }).collect();
@@ -317,9 +360,9 @@ fn main() {
                     for x in [MAGIC, STATS, 0, 0, (sent as f64 / el).round() as u32, (pct(&mut l, 0.5).max(0.0) * 1e3) as u32, 0, 0] { v.extend(x.to_le_bytes()); }
                     v.resize(64, 0); if s.write_all(&v).is_err() { break }
                 }
-                if stats && sent > 0 { println!("{}x{} captured {:.0}/s sent {:.0}/s ({coarse} coarse) {:.0} MB/s, {} tiles/frame | encode {:.2} (p99 {:.2}) | transfer {:.2} draw {:.2} | GNOME frame -> drawn on phone {:.2} (p99 {:.2}) ms",
+                if stats && sent > 0 { println!("{}x{} captured {:.0}/s sent {:.0}/s ({coarse} coarse, {wholes} whole) {:.0} MB/s, {} tiles/frame | encode {:.2} (p99 {:.2}) | transfer {:.2} draw {:.2} | GNOME frame -> drawn on phone {:.2} (p99 {:.2}) ms",
                     size.0, size.1, cap as f64 / el, sent as f64 / el, bytes as f64 / 1e6 / el, dt / et.len().max(1), pct(&mut et, 0.5), pct(&mut et, 0.99), pct(&mut rd, 0.5), pct(&mut dr, 0.5), pct(&mut l, 0.5), pct(&mut l, 0.99)); }
-                (sent, bytes, coarse, dt) = (0, 0, 0, 0); et.clear();
+                (sent, bytes, coarse, wholes, dt) = (0, 0, 0, 0, 0); et.clear();
             }
         }
         println!("{name}: disconnected"); lost = lost.or(Some(Instant::now()));

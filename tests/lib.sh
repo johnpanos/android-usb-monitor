@@ -26,7 +26,7 @@ no_device() { [ "$(monitors | wc -w)" = 1 ]; }
 shot() { gdbus call --session --dest org.gnome.Shell.Screenshot --object-path /org/gnome/Shell/Screenshot --method org.gnome.Shell.Screenshot.Screenshot false false "$1" > /dev/null; }
 start_phone() {
     export ANDROID_ADB_SERVER_PORT=5999 PATTERN_FILE=$T/pattern MONITOR_PAIR=${MONITOR_PAIR-$R/tests/monitor-pair}
-    mkfifo "$T/cmd"; python3 -u "$R/tools/fakephone.py" 9931 < "$T/cmd" > "$T/phone.log" 2>&1 & exec 7> "$T/cmd"
+    mkfifo "$T/cmd"; python3 -u "$R/tools/fakephone.py" 9931 $PHONE_ARGS < "$T/cmd" > "$T/phone.log" 2>&1 & exec 7> "$T/cmd"
     touch "$T/plugged"; python3 "$R/tests/fakeadb.py" 2> "$T/adb.log" & sleep 1
 }
 # The lock file is per user, and the installed service may be running
