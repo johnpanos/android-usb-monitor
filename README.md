@@ -72,9 +72,9 @@ To pair again, use "Forget paired PCs" in the app's settings. The PC's keys are 
 | `tests/pairing.sh` | Pairing happens once, impostors are refused | GNOME |
 | `tests/app.sh SERIAL` | The real app and pairing window, end to end. Clears the app's data. | an emulator or device |
 | `tests/pen.sh` | Position, pressure, tilt, eraser. Adds a monitor to your desktop for about 10 seconds. | GNOME, `/dev/uinput` |
-| `tests/tearing.sh SERIAL` | No torn pictures at full speed | a connected device |
+| `tests/tearing.sh SERIAL` | No torn pictures at full speed | a connected device, `ffmpeg` |
 
-The first three run in a hidden GNOME session. `tools/fakephone.py PORT` stands in for a device (connect with `monitor-host --port PORT`). `tools/testpattern.py scroll|type|still|flash [seconds]` shows test content on the virtual monitor.
+The first three run in a hidden GNOME session. `tools/fakephone.py PORT` stands in for a device (connect with `monitor-host --port PORT`). `tools/testpattern.py scroll|type|still|flash|split [seconds]` shows test content on the virtual monitor.
 
 ## Known limitations
 

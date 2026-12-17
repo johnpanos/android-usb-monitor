@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Full-screen test content on the virtual monitor. Usage: testpattern.py scroll|type|still|flash [seconds]
+"""Full-screen test content on the virtual monitor. Usage: testpattern.py scroll|type|still|flash|split [seconds]
 
-flash shows one solid color per frame, so a picture with two colors in it is a torn one (see tests/tearing.sh)."""
+flash shows one solid color per frame, so a picture with two colors in it is a torn one (see tests/tearing.sh).
+split does the same with two colors, to check that test."""
 import sys, time, gi
 gi.require_version("Gtk", "4.0"); gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gtk, Gdk, GLib, Graphene, Pango, PangoCairo
@@ -21,8 +22,10 @@ class View(Gtk.Widget):
         if self.key != (w, h, k): self.tex = page(w, h, k); self.key = (w, h, k); print(f"window {w}x{h} scale {k}", flush=True)
         r = lambda x, y, a, b: Graphene.Rect().init(x, y, a, b)
         y = -((self.n * 4 / k) % h) if mode == "scroll" else 0
-        if mode == "flash":
-            c = Gdk.RGBA(); c.red, c.green, c.blue, c.alpha = *[(.9 if self.n % 8 >> b & 1 else .1) for b in range(3)], 1; sn.append_color(c, r(0, 0, w, h)); self.n += 1; return
+        if mode in ("flash", "split"):
+            c = Gdk.RGBA(); c.red, c.green, c.blue, c.alpha = *[(.9 if self.n % 8 >> b & 1 else .1) for b in range(3)], 1; sn.append_color(c, r(0, 0, w, h))
+            if mode == "split" and self.n % 5 == 0: c.red = 1 - c.red; sn.append_color(c, r(0, h * .6, w, h * .4))
+            self.n += 1; return
         sn.append_texture(self.tex, r(0, y, w, h))
         if y: sn.append_texture(self.tex, r(0, y + h, w, h))
         if mode == "type":
