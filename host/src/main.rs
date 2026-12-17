@@ -1,21 +1,29 @@
-// Usage: monitor-host [--port 9918] [--scale S]
-// Phone side must be reachable: adb forward tcp:9918 localabstract:monitor
+// Usage: monitor-host [--scale S] [--grace SECONDS] [--stats]
+// Watches for USB devices. While the app is open on one, that device is a GNOME monitor.
+// One child process (--device SERIAL) serves each device. --port N serves tools/fakephone.py instead.
+mod adb;
+mod auth;
 mod enc;
+mod pen;
 use enc::{grid, Enc, Frame, BS};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::{exit, Child, Command};
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zbus::{blocking::{Connection, Proxy}, zvariant::{OwnedObjectPath, Value}};
 
 const MAGIC: u32 = 0x4e4f4d32;
-const FRAME: u32 = 1; const PING: u32 = 2;                                 // to phone
-const HELLO: u32 = 1; const ACK: u32 = 2; const PONG: u32 = 3; const TOUCH: u32 = 4;  // from phone
+const FRAME: u32 = 1; const PING: u32 = 2; const STATS: u32 = 3;                                 // to phone
+const HELLO: u32 = 1; const ACK: u32 = 2; const PONG: u32 = 3; const TOUCH: u32 = 4; const LEAVE: u32 = 5; const PEN: u32 = 6;  // from phone
 const MAX_INFLIGHT: u32 = 2;
 /// Above this many changed bytes a frame goes out in 6x6 and is sharpened to 4x4 afterwards.
 const BUDGET: usize = 1_000_000;
+/// Clock-offset samples needed before latency figures are trusted.
+const WARMUP: usize = 10;
 const SETTLE: Duration = Duration::from_millis(30);
 
 #[repr(C)] struct Desc { id: u64, fd: i32, w: u32, h: u32, stride: u32, offset: u32, modifier: u64, pts: i64 }
@@ -25,8 +33,8 @@ extern "C" {
     fn cap_release(id: u64);
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)] struct Mode { w: u32, h: u32, hz: u32, dpi: u32 }
-#[derive(Default)] struct Shared { pending: Option<Frame>, inflight: u32, hello: Option<Mode>, closed: bool, captured: u32,
+#[derive(Clone, Copy, PartialEq, Debug)] struct Mode { w: u32, h: u32, hz: u32, dpi: u32, version: u32, pen: bool }
+#[derive(Default)] struct Shared { pending: Option<Frame>, inflight: u32, hello: Option<Mode>, closed: bool, leave: bool, captured: u32,
     offset: Option<i64>, rtts: Vec<(i64, i64)>, lat: Vec<f64>, draw: Vec<f64>, read: Vec<f64> }
 static S: Mutex<Option<Shared>> = Mutex::new(None);
 static CV: Condvar = Condvar::new();
@@ -78,21 +86,38 @@ fn gnome() -> zbus::Result<(u32, mpsc::Sender<[u32; 4]>)> {
     Ok((node, tx))
 }
 
+/// Serves pen events once the monitor exists. Lives as long as the process: the tablet goes when the monitor does.
+fn start_pen(name: String, before: Vec<(String, String)>) {
+    std::thread::spawn(move || {
+        let r = pen::new_monitor(&before).map_err(|e| e.to_string()).and_then(|m| m.ok_or("no monitor".into())).and_then(|(v, s)| pen::Pen::new(&v, &s).map_err(|e| format!("/dev/uinput: {e}")));
+        let mut p = match r { Ok(p) => p, Err(e) => return eprintln!("{name}: the pen works as a finger, without pressure ({e})") };
+        let (tx, rx) = mpsc::channel(); PENTX.lock().unwrap().replace(tx); println!("{name}: pen ready");
+        for (flags, v) in rx { if let Err(e) = p.event(flags, v) { eprintln!("pen: {e}"); } }
+    });
+}
+
 fn reader(mut s: TcpStream, touch: OnceLock<mpsc::Sender<[u32; 4]>>, rx: mpsc::Receiver<mpsc::Sender<[u32; 4]>>) {
-    let mut b = [0u8; 64];
+    let mut b = [0u8; 64]; let mut size = (0.0, 0.0); let mut pen_down = false;
     while s.read_exact(&mut b).is_ok() {
         let u = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
         let q = |i: usize| i64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
         if u(0) != MAGIC { break }
+        let tap = |t: [u32; 4]| { if touch.get().is_none() { if let Ok(t) = rx.try_recv() { let _ = touch.set(t); } } if let Some(x) = touch.get() { let _ = x.send(t); } };
         match u(1) {
-            HELLO => { let m = Mode { w: u(2), h: u(3), hz: u(4), dpi: u(5) }; println!("phone: {m:?}"); with(|s| s.hello = Some(m)) }
+            HELLO => { let m = Mode { w: u(2), h: u(3), hz: u(4), dpi: u(5), version: u(6), pen: u(7) & 1 != 0 };
+                size = (m.w as f32, m.h as f32); with(|s| s.hello = Some(m)) }
+            LEAVE => with(|s| s.leave = true),
             ACK => with(|s| { s.inflight = s.inflight.saturating_sub(1);
                 let (pts, recv, read, done) = (q(2), q(3), q(4), q(5));
-                if let (Some(o), true) = (s.offset, pts > 0 && done > 0) { s.lat.push((done - o - pts) as f64 / 1e6); s.read.push((read - recv) as f64 / 1e6); s.draw.push((done - read) as f64 / 1e6); } }),
+                if let (Some(o), true) = (s.offset, pts > 0 && done > 0 && s.rtts.len() >= WARMUP) { s.lat.push((done - o - pts) as f64 / 1e6); s.read.push((read - recv) as f64 / 1e6); s.draw.push((done - read) as f64 / 1e6); } }),
             PONG => with(|s| { let (t0, t) = (q(2), now()); s.rtts.push((t - t0, q(3) - (t0 + t) / 2)); if s.rtts.len() > 40 { s.rtts.remove(0); }
                 s.offset = s.rtts.iter().min().map(|x| x.1); }),
-            TOUCH => { if touch.get().is_none() { if let Ok(t) = rx.try_recv() { let _ = touch.set(t); } }
-                if let Some(t) = touch.get() { let _ = t.send([u(2), u(3), u(4), u(5)]); } }
+            TOUCH => tap([u(2), u(3), u(4), u(5)]),
+            PEN => { let f = |i| f32::from_bits(u(i)); let down = u(2) & pen::DOWN != 0;
+                let sent = PENTX.lock().unwrap().as_ref().is_some_and(|t| t.send((u(2), [f(3), f(4), f(5), f(6), f(7)])).is_ok());
+                // Without a virtual tablet the pen still works as a finger
+                if !sent && (down || pen_down) { tap([if !down { 2 } else if pen_down { 1 } else { 0 }, 15, (f(3) * size.0).to_bits(), (f(4) * size.1).to_bits()]); }
+                pen_down = !sent && down; }
             _ => {}
         }
     }
@@ -131,56 +156,123 @@ fn message(e: &Enc, k: usize, set: &[bool], m: (u32, u32), seq: u32, pts: i64) -
 
 fn pct(v: &mut [f64], q: f64) -> f64 { if v.is_empty() { return 0.0 } v.sort_by(|a, b| a.total_cmp(b)); v[((v.len() - 1) as f64 * q) as usize] }
 
+/// Keeps one child per attached device. Unplugging ends it, and the monitor with it.
+fn watch(args: &[String]) -> ! {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or("/tmp".into());
+    let lock = std::fs::File::create(format!("{dir}/monitor-host.lock")).expect("lock file");
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { eprintln!("monitor-host is already running"); exit(1) }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || loop {
+        // When the adb server itself goes away nothing was unplugged: the last list stands until there is a new one
+        let e = adb::track(|l| { let _ = tx.send(l); });
+        if e.kind() == std::io::ErrorKind::ConnectionRefused {
+            if let Err(e) = Command::new("adb").arg("start-server").status() { eprintln!("cannot run adb: {e}"); }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    println!("watching for USB devices");
+    let mut attached: Vec<String> = vec![];
+    let mut kids: HashMap<String, (Option<Child>, Instant)> = HashMap::new();
+    loop {
+        if let Ok(l) = rx.recv_timeout(Duration::from_secs(1)) {
+            for d in l.iter().filter(|d| !attached.contains(d)) { println!("{d}: attached"); }
+            for d in attached.iter().filter(|d| !l.contains(d)) { println!("{d}: unplugged"); if let Some((Some(c), _)) = kids.get_mut(d) { let _ = c.kill(); } }
+            attached = l;
+        }
+        for k in kids.values_mut() { if k.0.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) { *k = (None, Instant::now()); } }
+        for d in &attached {
+            let idle = kids.get(d).is_none_or(|k| k.0.is_none() && k.1.elapsed() > Duration::from_secs(2));
+            if !idle { continue }
+            let mut c = Command::new("/proc/self/exe");
+            c.arg0("monitor-host").args(args).args(["--device", d]);
+            unsafe { c.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }); }
+            match c.spawn() { Ok(c) => { kids.insert(d.clone(), (Some(c), Instant::now())); } Err(e) => eprintln!("{d}: {e}") }
+        }
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let opt = |n: &str| a.iter().position(|x| x == n).map(|i| a[i + 1].clone());
-    let port: u16 = opt("--port").map_or(9918, |p| p.parse().unwrap());
-    let scale_opt: Option<f64> = opt("--scale").map(|s| s.parse().unwrap());
+    let opt = |n: &str| a.iter().position(|x| x == n).and_then(|i| a.get(i + 1).cloned());
+    let port: Option<u16> = opt("--port").map(|p| p.parse().expect("--port"));
+    let device = opt("--device");
+    if port.is_none() && device.is_none() { watch(&a[1..]) }
+    let mut name = device.clone().unwrap_or("test".into());
+    let scale_opt: Option<f64> = opt("--scale").map(|s| s.parse().expect("--scale"));
+    let grace = Duration::from_secs(opt("--grace").map_or(60, |s| s.parse().expect("--grace")));
+    let stats = a.iter().any(|x| x == "--stats");
     // Android density 160 is a 1x phone UI; desktop widgets read well at about 180 per 1x
     let scale = |m: &Mode| scale_opt.unwrap_or(((m.dpi as f64 / 180.0) * 4.0).round().max(4.0) / 4.0);
     let _ = ENC.set(Mutex::new(Enc::new())); with(|_| ());
     let mut cur: Option<Mode> = None; let mut stale: Vec<bool> = vec![]; let mut size = (0, 0); let mut seq = 0u32;
     let mut touch_tx: Option<mpsc::Sender<[u32; 4]>> = None;
+    // Since when nothing is showing the monitor (app closed or in the background, screen locked).
+    // It is kept for a while, so that a glance at something else does not rearrange the desktop.
+    let mut lost = Some(Instant::now());
+    let expire = |name: &str, cur: &Option<Mode>, lost: &Option<Instant>| if cur.is_some() && lost.is_some_and(|t| t.elapsed() > grace) {
+        println!("{name}: not in use for {} s, removing the monitor", grace.as_secs()); exit(0) };
 
     loop {
-        // (Re)connect. adb accepts even when the app is not running, so wait for its hello.
-        let mut s = loop { match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(s) => {
-                s.set_nodelay(true).unwrap(); with(|s| { s.closed = false; s.hello = None; s.inflight = 0; s.rtts.clear(); s.offset = None; });
-                let (tx, rx) = mpsc::channel(); if let Some(t) = &touch_tx { tx.send(t.clone()).unwrap(); }
-                let r = s.try_clone().unwrap(); std::thread::spawn(move || reader(r, OnceLock::new(), rx));
-                let g = S.lock().unwrap();
-                let (g, _) = CV.wait_timeout_while(g, Duration::from_secs(2), |s| { let s = s.as_ref().unwrap(); s.hello.is_none() && !s.closed }).unwrap();
-                let s2 = g.as_ref().unwrap(); if s2.hello.is_some() && !s2.closed { drop(g); CONNTX.lock().unwrap().replace(tx); break s }
-                drop(g); let _ = s.shutdown(std::net::Shutdown::Both); std::thread::sleep(Duration::from_millis(300));
+        // (Re)connect. The app says hello straight away, with size 0x0 while it has nothing on screen.
+        let mut s = loop {
+            let shown = name.clone();
+            expire(&name, &cur, &lost);
+            let c = match (&device, port) { (Some(d), _) => adb::open_app(d), (_, Some(p)) => TcpStream::connect(("127.0.0.1", p)), _ => unreachable!() };
+            match c {
+                Ok(mut s) => {
+                    s.set_nodelay(true).unwrap();
+                    match auth::handshake(&mut s, || expire(&shown, &cur, &lost)) {
+                        Ok(n) => if !n.is_empty() { name = n },
+                        Err(e) => {
+                            // adb accepts and then hangs up when nothing is listening yet
+                            if e.kind() != std::io::ErrorKind::UnexpectedEof { eprintln!("{name}: {e}"); }
+                            std::thread::sleep(Duration::from_secs(1)); continue
+                        }
+                    } with(|s| { s.closed = false; s.hello = None; s.inflight = 0; s.rtts.clear(); s.offset = None; });
+                    let (tx, rx) = mpsc::channel(); if let Some(t) = &touch_tx { tx.send(t.clone()).unwrap(); }
+                    let r = s.try_clone().unwrap(); std::thread::spawn(move || reader(r, OnceLock::new(), rx));
+                    CONNTX.lock().unwrap().replace(tx); break s
+                }
+                // Unplugged
+                Err(e) if e.to_string().contains("not found") => exit(0),
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(500)),
-        } };
-        println!("connected");
+        };
+        println!("{name}: app connected");
         let (mut ping, mut report, mut motion) = (Instant::now(), Instant::now(), Instant::now() - SETTLE);
         let (mut sent, mut bytes, mut coarse, mut dt, mut et) = (0u32, 0usize, 0u32, 0usize, vec![]);
         loop {
-            let any_stale = stale.iter().any(|&x| x);
+            expire(&name, &cur, &lost);
+            let hidden = lost.is_some();
+            let any_stale = !hidden && stale.iter().any(|&x| x);
             let g = S.lock().unwrap();
             let (mut g, _) = CV.wait_timeout_while(g, Duration::from_millis(if any_stale { 4 } else { 100 }), |s| { let s = s.as_ref().unwrap();
-                !s.closed && s.hello.is_none() && !(s.pending.is_some() && s.inflight < MAX_INFLIGHT) }).unwrap();
+                !s.closed && !s.leave && s.hello.is_none() && (hidden || s.pending.is_none() || s.inflight >= MAX_INFLIGHT) }).unwrap();
             let sh = g.as_mut().unwrap();
             if sh.closed { break }
+            if sh.leave { println!("{name}: disconnected on the device, removing the monitor"); exit(0) }
             let hello = sh.hello.take();
             let idle = sh.inflight == 0;
-            let f = if sh.inflight < MAX_INFLIGHT { sh.pending.take() } else { None };
+            let f = if !hidden && sh.inflight < MAX_INFLIGHT { sh.pending.take() } else { None };
             drop(g);
 
-            if let Some(m) = hello {
+            if hello.is_some_and(|m| m.w == 0 || m.h == 0) {
+                if cur.is_some() && lost.is_none() { println!("{name}: hidden"); }
+                lost = lost.or(Some(Instant::now()));
+            } else if let Some(m) = hello {
+                println!("{name}: {}x{} at {} Hz, {} dpi", m.w, m.h, m.hz, m.dpi); lost = None;
                 if cur.is_none() {
-                    let (node, tx) = gnome().expect("GNOME remote desktop API");
+                    let before = if m.pen { pen::monitors().unwrap_or_default() } else { vec![] };
+                    let (node, tx) = gnome().unwrap_or_else(|e| { eprintln!("{name}: GNOME refused the virtual monitor: {e}"); exit(1) });
                     touch_tx = Some(tx);
                     assert!(unsafe { cap_start(node, m.w, m.h, m.hz, scale(&m), on_frame, on_gone, on_scale) } >= 0, "pipewire");
+                    if m.pen { start_pen(name.clone(), before) }
                 } else if cur != Some(m) { unsafe { cap_resize(m.w, m.h, m.hz, scale(&m)) } }
                 if let (Some(t), Some(c)) = (&touch_tx, CONNTX.lock().unwrap().as_ref()) { let _ = c.send(t.clone()); }
                 cur = Some(m); stale.fill(true);   // a new surface starts out black
             }
-            let m = cur.unwrap();
+            // Nothing to send while hidden: a backgrounded app may be frozen and stop reading
+            let (Some(m), None) = (cur, lost) else { if let Some(f) = f { unsafe { cap_release(f.id) } } continue };
             let mut msgs = vec![];
             if let Some(f) = f {
                 let t = Instant::now();
@@ -211,7 +303,7 @@ fn main() {
                 let d: Vec<bool> = stale.iter_mut().map(|x| { let y = *x && left > 0; if y { left -= 1; *x = false } y }).collect();
                 msgs.push(message(&ENC.get().unwrap().lock().unwrap(), 0, &d, size, seq, 0));
             }
-            if ping.elapsed() > Duration::from_millis(250) {
+            if ping.elapsed() > Duration::from_millis(if with(|s| s.rtts.len()) < WARMUP { 10 } else { 250 }) {
                 ping = Instant::now(); let mut v = vec![];
                 for x in [MAGIC, PING, 0, 0, 0, 0, 0, 0] { v.extend(x.to_le_bytes()); }
                 v.extend(now().to_le_bytes()); v.resize(64, 0); if s.write_all(&v).is_err() { break }
@@ -220,12 +312,18 @@ fn main() {
             if report.elapsed() > Duration::from_secs(1) {
                 let el = report.elapsed().as_secs_f64(); report = Instant::now();
                 let (mut l, mut dr, mut rd, cap) = with(|s| (std::mem::take(&mut s.lat), std::mem::take(&mut s.draw), std::mem::take(&mut s.read), std::mem::take(&mut s.captured)));
-                if sent > 0 { println!("{}x{} captured {:.0}/s sent {:.0}/s ({coarse} coarse) {:.0} MB/s, {} tiles/frame | encode {:.2} (p99 {:.2}) | transfer {:.2} draw {:.2} | GNOME frame -> drawn on phone {:.2} (p99 {:.2}) ms",
+                if m.version >= 1 {
+                    let mut v = vec![];
+                    for x in [MAGIC, STATS, 0, 0, (sent as f64 / el).round() as u32, (pct(&mut l, 0.5).max(0.0) * 1e3) as u32, 0, 0] { v.extend(x.to_le_bytes()); }
+                    v.resize(64, 0); if s.write_all(&v).is_err() { break }
+                }
+                if stats && sent > 0 { println!("{}x{} captured {:.0}/s sent {:.0}/s ({coarse} coarse) {:.0} MB/s, {} tiles/frame | encode {:.2} (p99 {:.2}) | transfer {:.2} draw {:.2} | GNOME frame -> drawn on phone {:.2} (p99 {:.2}) ms",
                     size.0, size.1, cap as f64 / el, sent as f64 / el, bytes as f64 / 1e6 / el, dt / et.len().max(1), pct(&mut et, 0.5), pct(&mut et, 0.99), pct(&mut rd, 0.5), pct(&mut dr, 0.5), pct(&mut l, 0.5), pct(&mut l, 0.99)); }
                 (sent, bytes, coarse, dt) = (0, 0, 0, 0); et.clear();
             }
         }
-        println!("disconnected");
+        println!("{name}: disconnected"); lost = lost.or(Some(Instant::now()));
     }
 }
+static PENTX: Mutex<Option<mpsc::Sender<(u32, [f32; 5])>>> = Mutex::new(None);
 static CONNTX: Mutex<Option<mpsc::Sender<mpsc::Sender<[u32; 4]>>>> = Mutex::new(None);

@@ -1,0 +1,15 @@
+[Unit]
+Description=Android USB touchscreen monitor
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/monitor-host
+Restart=always
+RestartSec=3
+# The adb server may have been started from here and is shared with other tools: leave it running.
+# The per-device processes exit by themselves when the main one does.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

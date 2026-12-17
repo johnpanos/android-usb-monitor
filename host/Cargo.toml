@@ -2,11 +2,19 @@
 name = "monitor-host"
 version = "0.1.0"
 edition = "2021"
+license = "BSD-3-Clause"
+default-run = "monitor-host"
 
 [dependencies]
 ash = { version = "0.38", features = ["linked", "std"], default-features = false }
 zbus = "5"
 libc = "0.2"
+hmac = "0.13"
+sha2 = "0.11"
+num-bigint = "0.5"
+libadwaita = { version = "0.9", features = ["v1_6"] }
+gtk4 = { version = "0.11", features = ["v4_10"] }
+pangocairo = "0.22"
 
 [build-dependencies]
 cc = "1"

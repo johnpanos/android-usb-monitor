@@ -1,0 +1,7 @@
+{
+  "uuid": "android-usb-monitor@dev.monitor",
+  "name": "Android USB Monitor",
+  "description": "Keeps windows on an Android USB monitor when it changes shape, and brings them back when it returns.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "url": "https://github.com/johnpanos/android-usb-monitor"
+}

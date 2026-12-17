@@ -9,6 +9,7 @@
 #include <spa/utils/string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static double spa_strtod_c(const char *s) { double v = 1; spa_atod(s, &v); return v; }
 
@@ -62,8 +63,6 @@ static void on_param(void *u, uint32_t id, const struct spa_pod *p) {
         return;
     }
     if (id != SPA_PARAM_Format || spa_format_video_raw_parse(p, &c.fmt) < 0) return;
-    fprintf(stderr, "pipewire: %ux%u, max %u/%u Hz, modifier %lx\n", c.fmt.size.width, c.fmt.size.height,
-            c.fmt.max_framerate.num, c.fmt.max_framerate.denom, c.fmt.modifier);
     uint8_t buf[1024]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof buf); const struct spa_pod *o[2];
     o[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(6, 3, 8),
@@ -99,7 +98,10 @@ static void on_process(void *u) {
     c.frame(&o);
 }
 static void on_state(void *u, enum pw_stream_state o, enum pw_stream_state s, const char *e) {
-    fprintf(stderr, "pipewire: %s%s%s\n", pw_stream_state_as_string(s), e ? ": " : "", e ? e : "");
+    if (s != PW_STREAM_STATE_ERROR && s != PW_STREAM_STATE_UNCONNECTED) return;
+    // GNOME ended the session (shell restart, logout). The watcher starts a fresh process.
+    fprintf(stderr, "screen cast ended%s%s\n", e ? ": " : "", e ? e : "");
+    _exit(1);
 }
 static const struct pw_stream_events ev = { PW_VERSION_STREAM_EVENTS, .param_changed = on_param, .add_buffer = on_add,
     .remove_buffer = on_remove, .process = on_process, .state_changed = on_state };

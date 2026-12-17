@@ -7,3 +7,8 @@ build/
 *.log
 __pycache__/
 .claude/
+
+.gradle/
+.cxx/
+local.properties
+.impeccable/

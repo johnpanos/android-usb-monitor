@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(monitor CXX)
+add_library(monitor SHARED monitor.cpp)
+target_compile_features(monitor PRIVATE cxx_std_17)
+target_link_options(monitor PRIVATE -Wl,-z,max-page-size=16384)
+target_link_libraries(monitor android log EGL GLESv3)

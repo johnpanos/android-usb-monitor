@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Stands in for the pairing window: counts how often it opens and leaves the pattern where the simulated phone finds it."""
+import os, sys
+t = os.environ["T"]; open(t + "/windows-opened", "a").write("x")
+for l in sys.stdin:
+    if l.startswith("pattern "):
+        p = l.split()[1:]
+        n = t + "/wrong-first"
+        if os.path.exists(n): os.remove(n); p = p[::-1]
+        open(t + "/pattern.new", "w").write(" ".join(p)); os.rename(t + "/pattern.new", t + "/pattern")
